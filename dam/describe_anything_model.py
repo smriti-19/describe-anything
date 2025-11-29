@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+import math
 import torch.nn as nn
 import numpy as np
 from PIL import Image
@@ -24,14 +25,36 @@ from .model.mm_utils import KeywordsStoppingCriteria, process_image, tokenizer_i
 from .model import get_model_name_from_path, load_pretrained_model
 from transformers import TextIteratorStreamer
 from threading import Thread
+from transformers import LogitsProcessorList
+from .locality_guard import LocalityGuardProcessor, AttentionTracker
+
 
 class DescribeAnythingModel(nn.Module):
-    def __init__(self, model_path, conv_mode, prompt_mode, **kwargs):
-        super().__init__()
+#    def __init__(self, model_path, conv_mode, prompt_mode, **kwargs):
+#        super().__init__()
         
+#        self.model_path = model_path
+#        self.conv_mode = conv_mode
+#        self.prompt_mode = prompt_mode
+    def __init__(
+        self,
+        model_path,
+        conv_mode,
+        prompt_mode,
+        use_locality_guard: bool = False,
+        lambda_penalty: float = 0.0,
+        leakage_threshold: float = 0.8,
+        **kwargs,
+    ):
+        super().__init__()
         self.model_path = model_path
         self.conv_mode = conv_mode
         self.prompt_mode = prompt_mode
+
+        # LocalityGuard config
+        self.use_locality_guard = use_locality_guard
+        self.lambda_penalty = float(lambda_penalty)
+        self.leakage_threshold = float(leakage_threshold)
 
         if isinstance(model_path, str):
             self.tokenizer, self.model, _, _ = load_pretrained_model(model_path, None, None, **kwargs)
@@ -41,9 +64,90 @@ class DescribeAnythingModel(nn.Module):
             self.model = model_path["model"]
             self.tokenizer = model_path["tokenizer"]
             self.model_name = model_path.get("model_name", None)
-        
+           
+        self.safe_token_ids = self._build_safe_token_ids()
+        self.locality_guard_processor = None
+
         image_processor = self.model.vision_tower.image_processor
         self.model.config.image_processor = image_processor
+
+
+                # Make the model return attention weights during forward/generation
+        if hasattr(self.model, "config"):
+            try:
+                self.model.config.output_attentions = True
+            except Exception:
+                pass
+
+        self.attention_tracker: AttentionTracker | None = None
+        self._lg_hook_handles = []
+
+        if self.use_locality_guard:
+            self.attention_tracker = AttentionTracker()
+            self._register_localityguard_hooks()
+
+    def _register_localityguard_hooks(self) -> None:
+        """
+        Register a forward hook on one attention layer so that
+        AttentionTracker sees attention weights during generation.
+        """
+
+        if self.attention_tracker is None:
+            return
+        def make_hook(layer_name):
+            def hook(module, inputs, output):
+                attn = None
+
+            # Try to pick an attention tensor (3D/4D) from the output
+                if isinstance(output, tuple):
+                    for x in output:
+                        if isinstance(x, torch.Tensor) and x.dim() >= 3:
+                            attn = x
+                            break
+                elif isinstance(output, torch.Tensor) and output.dim() >= 3:
+                    attn = output
+
+                if (attn is not None) and (not hasattr(self, "_printed_attn_shape")):
+                    print("[LG DEBUG] Raw attention tensor shape:", attn.shape)
+                    self._printed_attn_shape = True
+
+                self.attention_tracker.record(attn)
+
+            return hook	
+
+        """def make_hook(layer_name):
+            def hook(module, inputs, output):
+                # Debug: inspect what this attention module returns
+#                print(f"[LG hook] layer={layer_name}, type(output)={type(output)}")
+
+                attn = None
+
+                if isinstance(output, tuple):
+ #                   print(f"[LG hook] tuple len={len(output)}")
+                    #for i, x in enumerate(output):
+                    #    if isinstance(x, torch.Tensor):
+  #                          print(f"[LG hook]  idx {i}: shape={tuple(x.shape)}")
+                    # Heuristic: try to pick a likely attention tensor
+                    for x in output:
+                        if isinstance(x, torch.Tensor) and x.dim() >= 3:
+                            attn = x
+                            break
+                elif isinstance(output, torch.Tensor):
+   #                 print(f"[LG hook] single tensor shape={tuple(output.shape)}")
+                    attn = output
+
+                self.attention_tracker.record(attn)
+            return hook"""
+
+        for name, module in self.model.named_modules():
+            low = name.lower()
+            if "attn" in low:
+                h = module.register_forward_hook(make_hook(name))
+                self._lg_hook_handles.append(h)
+    #            print("[LocalityGuard] registered hook on:", name)
+                break
+
+
 
     def get_prompt(self, qs):
         if DEFAULT_IMAGE_TOKEN not in qs:
@@ -194,6 +298,7 @@ class DescribeAnythingModel(nn.Module):
             images=image_tensors,
             do_sample=True if temperature > 0 else False,
             use_cache=True,
+            output_attentions=True,
             stopping_criteria=[stopping_criteria],
             streamer=streamer,
             temperature=temperature,
@@ -202,6 +307,77 @@ class DescribeAnythingModel(nn.Module):
             max_new_tokens=max_new_tokens,
             **kwargs
         )
+	        # Attach LocalityGuard logits processor if enabled
+        """if self.use_locality_guard:
+            lp_list = generation_kwargs.get("logits_processor", None)
+
+            if lp_list is None:
+                lp_list = LogitsProcessorList()
+            elif isinstance(lp_list, list):
+                lp_list = LogitsProcessorList(lp_list)
+
+            lp_list.append(
+                LocalityGuardProcessor(
+                    lambda_penalty=self.lambda_penalty,
+                    tracker=self.attention_tracker,
+                )
+            )
+
+            generation_kwargs["logits_processor"] = lp_list"""
+
+            # Attach LocalityGuard logits processor if enabled
+        if self.use_locality_guard:
+            lp_list = generation_kwargs.get("logits_processor", None)
+
+            if lp_list is None:
+                lp_list = LogitsProcessorList()
+            elif isinstance(lp_list, list):
+                lp_list = LogitsProcessorList(lp_list)
+
+        # For now we only support batch size 1 with LocalityGuard
+            assert len(mask_pils) == 1, "LocalityGuard currently supports only batch size 1"
+            mask_pil_single = mask_pils[0]
+
+        # TEMP: use the attention length K we observed (e.g. 2560)
+        # Later we’ll infer this from the actual attention tensor
+            K = 2560
+
+            region_mask = DescribeAnythingModel.build_region_mask_from_pil(
+                mask_pil_single,
+                K,
+                device=self.model.device,
+            )
+
+            """lg_proc = LocalityGuardProcessor(
+            lambda_penalty=self.lambda_penalty,
+            tracker=self.attention_tracker,
+            region_mask=region_mask,
+        )"""
+
+            lg_proc = LocalityGuardProcessor(
+                lambda_penalty=self.lambda_penalty,
+                tracker=self.attention_tracker,
+                region_mask=region_mask,
+                safe_token_ids=self.safe_token_ids,
+                leakage_threshold=self.leakage_threshold,
+            )
+
+            self.locality_guard_processor = lg_proc
+
+            lp_list.append(lg_proc)
+            generation_kwargs["logits_processor"] = lp_list
+
+
+            #lp_list.append(
+             #   LocalityGuardProcessor(
+              #      lambda_penalty=self.lambda_penalty,
+               #     tracker=self.attention_tracker,
+                #    region_mask=region_mask,
+                #)
+            #)
+            #generation_kwargs["logits_processor"] = lp_list
+
+
 
         if streaming:
             thread = Thread(target=self.model.generate, kwargs=generation_kwargs)
@@ -227,3 +403,47 @@ class DescribeAnythingModel(nn.Module):
             outputs = outputs.strip()
 
             yield outputs
+
+    @staticmethod
+    def infer_grid_dims(num_tokens: int):
+        s = int(math.sqrt(num_tokens))
+        for h in range(s, 0, -1):
+            if num_tokens % h == 0:
+                w = num_tokens // h
+                return h, w
+        return 1, num_tokens
+
+    @staticmethod
+    def build_region_mask_from_pil(mask_pil: Image.Image, K: int, device):
+    # mask_pil: non-zero = inside region
+        mask_arr = np.array(mask_pil.convert("L"))
+        binary = mask_arr > 0  # True inside
+
+        H_tok, W_tok = DescribeAnythingModel.infer_grid_dims(K)
+
+        mask_resized = Image.fromarray(binary.astype(np.uint8) * 255).resize(
+            (W_tok, H_tok),
+            resample=Image.NEAREST,
+        )
+        binary_small = np.array(mask_resized) > 0   # [H_tok, W_tok]
+        flat = binary_small.reshape(-1)             # [K]
+        region_mask = torch.from_numpy(flat).to(device=device, dtype=torch.bool)
+        return region_mask
+    
+    def _build_safe_token_ids(self):
+    # Rough set of very common / structural tokens
+        safe_text = (
+            " a an the this that "
+            "of in on at to for from with without by "
+            "and or but if then "
+            "it its they them "
+            "is are was were be being been "
+            ", . ; : - ( ) \" '"
+        )
+    # Encode using DAM tokenizer; no special tokens
+        ids = self.tokenizer.encode(safe_text, add_special_tokens=False)
+        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        if eos_id is not None:
+            ids.append(eos_id)
+        return sorted(set(ids))
+
